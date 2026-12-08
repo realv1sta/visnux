@@ -15,8 +15,43 @@ GPU_CHOICE=""
 GPU_PKGS=""
 GPU_LABEL=""
 BOOTLOADER="grub"
+KERNEL_CHOICE="vsx"
+KERNEL_PKGS="vsx-kernel vsx-kernel-headers"
+KERNEL_IMAGE="vmlinuz-vsx"
+INITRAMFS_IMAGE="initramfs-vsx.img"
+FALLBACK_IMAGE="initramfs-vsx-fallback.img"
 BL_PKGS=""
 LOGFILE="/tmp/visnux_install.log"
+
+append_elov_repo() {
+    local conf="$1"
+    [ -f "$conf" ] || return 1
+    if ! grep -q '^\[ELOV\]$' "$conf"; then
+        cat >> "$conf" <<'ELOVCONF'
+
+[ELOV]
+SigLevel = Optional TrustAll
+Server = https://realv1sta.github.io/ELOV
+ELOVCONF
+    fi
+}
+
+resolve_kernel_packages() {
+    case "$KERNEL_CHOICE" in
+        vsx)
+            KERNEL_PKGS="vsx-kernel vsx-kernel-headers"
+            KERNEL_IMAGE="vmlinuz-vsx"
+            INITRAMFS_IMAGE="initramfs-vsx.img"
+            FALLBACK_IMAGE="initramfs-vsx-fallback.img"
+            ;;
+        *)
+            KERNEL_PKGS="linux linux-headers"
+            KERNEL_IMAGE="vmlinuz-linux"
+            INITRAMFS_IMAGE="initramfs-linux.img"
+            FALLBACK_IMAGE="initramfs-linux-fallback.img"
+            ;;
+    esac
+}
 
 check_mount() {
     mountpoint -q /mnt
@@ -272,6 +307,11 @@ resolve_gpu_packages() {
     esac
     GPU_PKGS=$(echo $list | tr ' ' '\n' | sort -u | tr '\n' ' ')
     GPU_PKGS=${GPU_PKGS% }
+    if [ "$KERNEL_CHOICE" == "vsx" ]; then
+        case " $GPU_PKGS " in
+            *" nvidia-open "*) GPU_PKGS=$(echo "$GPU_PKGS" | sed 's/\bnvidia-open\b/nvidia-open-dkms dkms/') ;;
+        esac
+    fi
 }
 
 bootloader_chroot_script() {
@@ -285,20 +325,29 @@ if [ \$? -ne 0 ]; then
     exit 1
 fi
 
-cat <<'LIMINECONF' > "$EFI_DIR/EFI/limine/limine.conf"
+KERNEL_IMAGE="\${VISNUX_KERNEL_NAME:-$KERNEL_IMAGE}"
+INITRAMFS_IMAGE="\${VISNUX_INITRD_NAME:-$INITRAMFS_IMAGE}"
+FALLBACK_IMAGE="\${VISNUX_FALLBACK_NAME:-$FALLBACK_IMAGE}"
+[ -f "/boot/\$FALLBACK_IMAGE" ] || FALLBACK_IMAGE="\$INITRAMFS_IMAGE"
+if [ ! -f "/boot/\$KERNEL_IMAGE" ] || [ ! -f "/boot/\$INITRAMFS_IMAGE" ]; then
+    echo "FATAL: could not locate the installed kernel (\$KERNEL_IMAGE) or initramfs (\$INITRAMFS_IMAGE) under /boot." >&2
+    exit 1
+fi
+
+cat <<LIMINECONF > "$EFI_DIR/EFI/limine/limine.conf"
 timeout: 5
 
 /Visnux Linux
     protocol: linux
-    path: boot():/vmlinuz-linux
+    path: boot():/\$KERNEL_IMAGE
     cmdline: root=UUID=$ROOT_UUID rw
-    module_path: boot():/initramfs-linux.img
+    module_path: boot():/\$INITRAMFS_IMAGE
 
 /Visnux Linux (fallback initramfs)
     protocol: linux
-    path: boot():/vmlinuz-linux
+    path: boot():/\$KERNEL_IMAGE
     cmdline: root=UUID=$ROOT_UUID rw
-    module_path: boot():/initramfs-linux-fallback.img
+    module_path: boot():/\$FALLBACK_IMAGE
 LIMINECONF
 
 if [ -f "$EFI_DIR/EFI/Microsoft/Boot/bootmgfw.efi" ]; then
@@ -381,10 +430,234 @@ fi
 
 sed -i 's/^#*GRUB_DISTRIBUTOR=.*/GRUB_DISTRIBUTOR="Visnux"/' /etc/default/grub || echo 'GRUB_DISTRIBUTOR="Visnux"' >> /etc/default/grub
 sed -i 's/^#*GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/' /etc/default/grub || echo 'GRUB_DISABLE_OS_PROBER=false' >> /etc/default/grub
+sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="loglevel=4"/' /etc/default/grub
 grub-mkconfig -o /boot/grub/grub.cfg
+if [ -n "\${VISNUX_KERNEL_NAME:-}" ]; then
+    grep -Fq "\$VISNUX_KERNEL_NAME" /boot/grub/grub.cfg || { echo "FATAL: grub.cfg does not reference the kernel \$VISNUX_KERNEL_NAME." >&2; exit 1; }
+    grep -Fq "\$VISNUX_INITRD_NAME" /boot/grub/grub.cfg || { echo "FATAL: grub.cfg does not reference the initramfs \$VISNUX_INITRD_NAME." >&2; exit 1; }
+fi
 BLEOF
             ;;
     esac
+}
+
+kernel_finalize_chroot_script() {
+    cat <<KHEAD
+KERNEL_CHOICE="$KERNEL_CHOICE"
+KERNEL_PKGS="$KERNEL_PKGS"
+ROOT_UUID="$ROOT_UUID"
+KHEAD
+    cat <<'KBODY'
+set -o pipefail
+
+VISNUX_REPORT=/root/visnux-boot-report.txt
+: > "$VISNUX_REPORT"
+vsay() { echo "$@" | tee -a "$VISNUX_REPORT"; }
+vdie() { echo "FATAL: $*" | tee -a "$VISNUX_REPORT" >&2; exit 1; }
+
+vsay "=== Visnux boot finalization ==="
+vsay "Kernel selection: $KERNEL_CHOICE ($KERNEL_PKGS)"
+vsay "Root filesystem UUID: $ROOT_UUID"
+
+command -v file >/dev/null 2>&1 || pacman -S --needed --noconfirm file </dev/null >/dev/null 2>&1 || true
+kernel_version_of() { file -bL "$1" 2>/dev/null | sed -n 's/.*version \([^ ,]*\).*/\1/p'; }
+
+KPKG=${KERNEL_PKGS%% *}
+for kp in $KERNEL_PKGS; do
+    pacman -Q "$kp" >/dev/null 2>&1 || vdie "kernel package '$kp' is not installed."
+done
+vsay "Installed: $(pacman -Q $KERNEL_PKGS | tr '\n' ' ')"
+
+PKG_FILES=$(pacman -Ql "$KPKG" | awk '{print $2}')
+
+# A release only counts if it carries a non-empty modules.dep: that is the file
+# mkinitcpio and depmod actually read, and it is missing from an empty
+# directory. The previous logic took the alphabetically first directory name and
+# never looked inside it, which is how an empty /usr/lib/modules/<release>/ got
+# through and produced an unbootable install.
+KREAL=$(find /usr/lib/modules -mindepth 2 -maxdepth 2 -name modules.dep -printf '%h\n' 2>/dev/null | sed 's#.*/##' | sort -u)
+if [ -z "$KREAL" ]; then
+    vdie "no directory under /usr/lib/modules contains modules.dep for $KPKG - no usable kernel is installed."
+fi
+
+# Prefer the releases this package owns, but only if at least one of them is
+# real: a package that owns module directories yet ships no modules.dep is
+# broken and must not be papered over with somebody else's kernel.
+KOWN=$(printf '%s\n' "$PKG_FILES" | sed -n 's#^/usr/lib/modules/\([^/][^/]*\)/.*#\1#p' | sort -u)
+KPOOL=""
+for d in $KOWN; do
+    if printf '%s\n' "$KREAL" | grep -qxF "$d"; then
+        KPOOL="$KPOOL$d
+"
+    fi
+done
+if [ -n "$KOWN" ] && [ -z "$KPOOL" ]; then
+    vdie "$KPKG is installed but its modules directory has no modules.dep - the kernel package is broken."
+fi
+[ -n "$KPOOL" ] || KPOOL="$KREAL"
+
+# Prefer the release reported by the installed kernel image, so the image and
+# the modules directory cannot disagree (a mismatch drops straight into the
+# initramfs emergency shell); otherwise take the newest by version order - never
+# alphabetical, since "7.3.8-vsx" sorts before "7.3.8".
+KREL=""
+for pass in own any; do
+    [ -n "$KREL" ] && break
+    for f in /boot/vmlinuz-* /boot/vmlinuz; do
+        [ -f "$f" ] || continue
+        if [ "$pass" = "own" ]; then
+            case "$KERNEL_CHOICE" in
+                vsx) case "${f##*/}" in *vsx*) ;; *) continue ;; esac ;;
+            esac
+        fi
+        v=$(kernel_version_of "$f")
+        [ -n "$v" ] || continue
+        if printf '%s\n' "$KPOOL" | grep -qxF "$v"; then
+            KREL="$v"
+            break
+        fi
+    done
+done
+[ -n "$KREL" ] || KREL=$(printf '%s\n' "$KPOOL" | sort -V | tail -n 1)
+if [ -z "$KREL" ] || [ ! -s "/usr/lib/modules/$KREL/modules.dep" ]; then
+    vdie "no usable kernel modules directory under /usr/lib/modules for $KPKG."
+fi
+vsay "Kernel release (modules directory): $KREL"
+
+if [ "$KERNEL_CHOICE" == "arch" ] && [ -f /etc/mkinitcpio.d/linux.preset ]; then
+    vsay "Arch kernel: rebuilding the initramfs from the linux preset."
+    if ! mkinitcpio -p linux </dev/null 2>&1 | tee -a "$VISNUX_REPORT"; then
+        vdie "mkinitcpio -p linux failed."
+    fi
+    KNAME=vmlinuz-linux
+    INAME=initramfs-linux.img
+    FNAME=initramfs-linux-fallback.img
+else
+    KIMG=""
+    for f in /boot/vmlinuz-* /boot/vmlinuz "/usr/lib/modules/$KREL/vmlinuz"; do
+        [ -f "$f" ] || continue
+        if [ "$(kernel_version_of "$f")" == "$KREL" ]; then
+            KIMG="$f"
+            break
+        fi
+    done
+
+    if [ -z "$KIMG" ]; then
+        for f in $(printf '%s\n' "$PKG_FILES" | grep -E '(^|/)(vmlinuz|bzImage)[^/]*$'); do
+            if [ -f "$f" ]; then
+                KIMG="$f"
+                break
+            fi
+        done
+        [ -n "$KIMG" ] || vdie "could not find a kernel image belonging to $KPKG."
+        IMGVER=$(kernel_version_of "$KIMG")
+        vsay "WARNING: kernel image $KIMG reports version '${IMGVER:-unknown}' but its modules directory is '$KREL'."
+        if [ -n "$IMGVER" ] && [ "$IMGVER" != "$KREL" ]; then
+            if [ -d "/usr/lib/modules/$IMGVER" ]; then
+                KREL="$IMGVER"
+            else
+                vdie "kernel image version '$IMGVER' has no /usr/lib/modules/$IMGVER directory. The kernel and its modules do not match, which drops you into the initramfs emergency shell on boot."
+            fi
+        fi
+    fi
+
+    case "$KIMG" in
+        /boot/vmlinuz-*) ;;
+        *)
+            KPB=$(cat "/usr/lib/modules/$KREL/pkgbase" 2>/dev/null)
+            install -Dm644 "$KIMG" "/boot/vmlinuz-${KPB:-$KREL}" || vdie "could not copy the kernel image into /boot."
+            KIMG="/boot/vmlinuz-${KPB:-$KREL}"
+            ;;
+    esac
+    KNAME=${KIMG##*/}
+    KSUF=${KNAME#vmlinuz-}
+    INAME="initramfs-${KSUF}.img"
+    FNAME="initramfs-${KSUF}-fallback.img"
+    vsay "Kernel image: /boot/$KNAME (reports version $(kernel_version_of "/boot/$KNAME"))"
+
+    depmod "$KREL" </dev/null >/dev/null 2>&1 || true
+
+    COMP=gzip
+    KCONF="/usr/lib/modules/$KREL/build/.config"
+    if [ -r "$KCONF" ]; then
+        COMP=""
+        for pair in gzip:GZIP zstd:ZSTD xz:XZ lzma:LZMA bzip2:BZIP2 lz4:LZ4 lzop:LZO; do
+            if grep -q "^CONFIG_RD_${pair#*:}=y" "$KCONF"; then
+                COMP=${pair%%:*}
+                break
+            fi
+        done
+        [ -n "$COMP" ] || vdie "the kernel config has no initramfs decompressor (CONFIG_RD_*), so it cannot unpack any initramfs."
+        grep -q '^CONFIG_BLK_DEV_INITRD=y' "$KCONF" || vdie "the kernel was built without CONFIG_BLK_DEV_INITRD, so it cannot boot an initramfs."
+        for opt in DEVTMPFS INOTIFY_USER SIGNALFD TIMERFD EPOLL FHANDLE UNIX SYSFS PROC_FS TMPFS; do
+            grep -q "^CONFIG_${opt}=[ym]" "$KCONF" || vsay "WARNING: kernel config lacks CONFIG_${opt}; udev and the initramfs may not work without it."
+        done
+    else
+        vsay "NOTE: no kernel .config found at $KCONF; using gzip initramfs compression."
+    fi
+
+    vsay "Building $INAME (compression: $COMP, generic hardware support)"
+    if ! mkinitcpio -k "$KREL" -c /etc/mkinitcpio.conf -z "$COMP" -S autodetect,kms -g "/boot/$INAME" </dev/null 2>&1 | tee -a "$VISNUX_REPORT"; then
+        vdie "mkinitcpio failed while building /boot/$INAME."
+    fi
+    vsay "Building $FNAME (compression: $COMP, with graphics modules)"
+    if ! mkinitcpio -k "$KREL" -c /etc/mkinitcpio.conf -z "$COMP" -S autodetect -g "/boot/$FNAME" </dev/null 2>&1 | tee -a "$VISNUX_REPORT"; then
+        vdie "mkinitcpio failed while building /boot/$FNAME."
+    fi
+fi
+
+[ -s "/boot/$KNAME" ] || vdie "kernel image /boot/$KNAME is missing."
+[ -s "/boot/$INAME" ] || vdie "initramfs /boot/$INAME was not created."
+[ -s "/boot/$FNAME" ] || FNAME="$INAME"
+
+INITLIST=/tmp/visnux-initrd.list
+if command -v lsinitcpio >/dev/null 2>&1; then
+    lsinitcpio "/boot/$INAME" > "$INITLIST" 2>/dev/null || vdie "the initramfs /boot/$INAME is not a valid archive."
+    grep -q "usr/lib/modules/$KREL/modules.dep" "$INITLIST" || vdie "the initramfs does not contain modules for kernel $KREL, so it would drop to an emergency shell."
+
+    RFS=$(findmnt -no FSTYPE / 2>/dev/null)
+    if [ -n "$RFS" ]; then
+        if grep -qE "/${RFS}\.ko" "$INITLIST"; then
+            vsay "Root filesystem driver '$RFS': present in the initramfs."
+        elif grep -qE "(^|/)${RFS}\.ko" "/usr/lib/modules/$KREL/modules.builtin" 2>/dev/null; then
+            vsay "Root filesystem driver '$RFS': built into the kernel."
+        else
+            vdie "kernel $KREL has no '$RFS' filesystem support (neither a module in the initramfs nor built in), so it cannot mount the root partition."
+        fi
+    fi
+
+    RSRC=$(findmnt -no SOURCE / 2>/dev/null)
+    RDEV=${RSRC#/dev/}
+    if [ -n "$RDEV" ] && [ -e "/sys/class/block/$RDEV" ]; then
+        rp=$(readlink -f "/sys/class/block/$RDEV")
+        drivers=""
+        while [ "$rp" != "/" ] && [ "$rp" != "/sys" ] && [ -n "$rp" ]; do
+            if [ -L "$rp/driver" ]; then
+                drivers="$drivers $(basename "$(readlink -f "$rp/driver")")"
+            fi
+            rp=$(dirname "$rp")
+        done
+        for drv in $drivers; do
+            mod=$drv
+            [ "$drv" == "sd" ] && mod=sd_mod
+            pat=$(printf '%s' "$mod" | sed 's/[-_]/[-_]/g')
+            if grep -qE "/${pat}\.ko" "$INITLIST" || grep -qE "(^|/)${pat}\.ko" "/usr/lib/modules/$KREL/modules.builtin" 2>/dev/null; then
+                vsay "Root disk driver '$drv': OK"
+            else
+                vsay "WARNING: root disk driver '$drv' (module '$mod') is neither in the initramfs nor built into the kernel."
+            fi
+        done
+    fi
+fi
+
+vsay "Boot files in /boot:"
+ls -lh /boot 2>&1 | tee -a "$VISNUX_REPORT"
+
+VISNUX_KERNEL_NAME="$KNAME"
+VISNUX_INITRD_NAME="$INAME"
+VISNUX_FALLBACK_NAME="$FNAME"
+vsay "Using kernel $VISNUX_KERNEL_NAME with initramfs $VISNUX_INITRD_NAME (fallback: $VISNUX_FALLBACK_NAME)"
+KBODY
 }
 
 resolve_bootloader_packages() {
@@ -404,7 +677,7 @@ if ! network_preflight_check; then
 fi
 
 while true; do
-    MENU=$(dialog --title "Installation Menu" --menu "Choose an option" 22 55 10 \
+    MENU=$(dialog --title "Installation Menu" --menu "Choose an option" 23 60 11 \
         1 "User Account" \
         2 "Hostname" \
         3 "Root Password" \
@@ -414,7 +687,8 @@ while true; do
         7 "Boot Mode" \
         8 "GPU Drivers" \
         9 "Bootloader" \
-        10 "Install" 3>&1 1>&2 2>&3 3>&-)
+        10 "Kernel" \
+        11 "Install" 3>&1 1>&2 2>&3 3>&-)
     
     STATUS=$?
     clear
@@ -580,6 +854,17 @@ while true; do
     fi
 
     if [ "$MENU" == "10" ]; then
+        CHOICE=$(dialog --title "Kernel Selection" --menu "Choose the kernel for your Visnux installation:" 12 78 2 \
+            vsx "VSX kernel (vsx-kernel + vsx-kernel-headers) [DEFAULT]" \
+            arch "Arch Linux kernel (linux + linux-headers)" 3>&1 1>&2 2>&3 3>&-); clear
+        if [ -n "$CHOICE" ]; then
+            KERNEL_CHOICE="$CHOICE"
+            resolve_kernel_packages
+            dialog --title "Kernel Set" --msgbox "Selected: $KERNEL_CHOICE\nPackages: $KERNEL_PKGS" 0 0; clear
+        fi
+    fi
+
+    if [ "$MENU" == "11" ]; then
 
         MISSING=""
         [ -z "$USER_" ] && MISSING="${MISSING}\n - User Account"
@@ -721,6 +1006,13 @@ while true; do
             INIT_OK=true
             echo "=== Installing Visnux - be a tree <3 ==="
             fix_keyrings_and_time
+            append_elov_repo /etc/pacman.conf || INIT_OK=false
+            # ELOV's package database must be refreshed after adding its stanza
+            # and BEFORE pacstrap tries to resolve visnux packages.
+            if [ "$INIT_OK" == "true" ]; then
+                pacman -Sy --noconfirm 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+            fi
+            resolve_kernel_packages
 
 #systemd
             if [ "$INIT" == "1" ]; then
@@ -728,7 +1020,9 @@ while true; do
                 
                 bootstrap_keyring archlinux-keyring /etc/pacman.conf archlinux
 
-                pacstrap -K /mnt base base-devel linux linux-firmware sof-firmware $BL_PKGS sudo --overwrite="*" 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+                if [ "$INIT_OK" == "true" ]; then
+                    pacstrap -C /etc/pacman.conf -K /mnt base base-devel $KERNEL_PKGS linux-firmware sof-firmware $BL_PKGS sudo --overwrite="*" 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+                fi
                 
                 if [ "$INIT_OK" == "true" ]; then
                     genfstab -U /mnt > /mnt/etc/fstab
@@ -737,7 +1031,9 @@ while true; do
 
                     sed -i 's/^#*ParallelDownloads = .*/ParallelDownloads = 12/' /mnt/etc/pacman.conf
                     sed -i '/^ParallelDownloads = 12/a Color\nILoveCandy' /mnt/etc/pacman.conf
+                    append_elov_repo /mnt/etc/pacman.conf || INIT_OK=false
 
+                    if [ "$INIT_OK" == "true" ]; then
                     arch-chroot /mnt /bin/bash 2>&1 <<EOF | tee -a "$LOGFILE"
 pacman -Sy --noconfirm archlinux-keyring || true
 
@@ -759,7 +1055,7 @@ cat <<HOSTSEOF > /etc/hosts
 127.0.1.1   $HOST.localdomain $HOST
 HOSTSEOF
 
-mkinitcpio -P
+if compgen -G "/etc/mkinitcpio.d/*.preset" >/dev/null; then mkinitcpio -P; else echo "No mkinitcpio preset supplied by kernel package; deferring initramfs generation."; fi
 
 cat <<OSSEOF > /etc/os-release
 NAME="Visnux"
@@ -812,13 +1108,11 @@ useradd -m -G wheel "$USER_"
 echo "$USER_:$PASSWORD" | chpasswd
 sed -i 's/^# %wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/' /etc/sudoers
 
-$(bootloader_chroot_script)
-
 DE_PKGS=""
 if [ "$DE" == "1" ]; then
     DE_PKGS="plasma konsole dolphin wl-clipboard kitty fastfetch sddm networkmanager nano sudo power-profiles-daemon"
 elif [ "$DE" == "2" ]; then
-    DE_PKGS="xorg-server xfce4 xfce4-whiskermenu-plugin xclip maim xfce4-pulseaudio-plugin kitty fastfetch sddm networkmanager nano sudo power-profiles-daemon"
+    DE_PKGS="xorg-server xorg-xinit xorg-xrandr xf86-input-libinput mesa xfce4-session xfce4-panel xfce4-settings xfdesktop xfwm4 thunar thunar-volman tumbler xfconf exo garcon xfce4-appfinder xfce4-terminal xfce4-power-manager xfce4-whiskermenu-plugin xclip maim xfce4-pulseaudio-plugin kitty fastfetch sddm networkmanager nano sudo power-profiles-daemon"
 fi
 
 for attempt in 1 2 3; do
@@ -831,10 +1125,19 @@ for attempt in 1 2 3; do
     sleep 5
 done
 
+if [ "$DE" == "2" ]; then
+    echo "=== Verifying Xorg and XFCE desktop installation ===" >&2
+    for desktop_pkg in xorg-server xorg-xinit xf86-input-libinput mesa xfce4-session xfce4-panel xfce4-settings xfdesktop xfwm4 thunar sddm; do
+        pacman -Q "\$desktop_pkg" >/dev/null 2>&1 || { echo "FATAL: required XFCE/Xorg package missing: \$desktop_pkg" >&2; exit 1; }
+    done
+    command -v startxfce4 >/dev/null 2>&1 || { echo "FATAL: startxfce4 was not installed; XFCE session cannot start." >&2; exit 1; }
+    [ -f /usr/share/xsessions/xfce.desktop ] || { echo "FATAL: XFCE X11 session file is missing." >&2; exit 1; }
+fi
+
 if [ -n "$GPU_PKGS" ]; then
     pacman -S --noconfirm --needed --overwrite="*" $GPU_PKGS || echo "WARNING: GPU driver install failed ($GPU_PKGS), continuing without it." >&2
     case " $GPU_PKGS " in
-        *" nvidia-open "*) mkinitcpio -P ;;
+        *" nvidia-open "*) if compgen -G "/etc/mkinitcpio.d/*.preset" >/dev/null; then mkinitcpio -P; else echo "No mkinitcpio preset supplied by kernel package; deferring initramfs generation."; fi ;;
     esac
 fi
 
@@ -842,6 +1145,7 @@ systemctl enable NetworkManager
 systemctl enable sddm --force
 EOF
                     [ $? -ne 0 ] && INIT_OK=false
+                    fi
                 fi
             fi
 
@@ -882,10 +1186,16 @@ Server = https://artixlinux.mirror.garr.it/\$repo/os/\$arch
 Server = https://mirror.freedif.org/artix/\$repo/os/\$arch
 EOF
 
+                append_elov_repo "$ARTIX_CONF" || INIT_OK=false
+                if [ "$INIT_OK" == "true" ]; then
+                    pacman --config "$ARTIX_CONF" -Sy --noconfirm 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+                fi
                 bootstrap_keyring artix-keyring "$ARTIX_CONF" artix
                 bootstrap_keyring archlinux-keyring "$ARTIX_CONF" archlinux /etc/pacman.conf
 
-                pacstrap -C "$ARTIX_CONF" /mnt base base-devel openrc elogind-openrc linux linux-firmware sof-firmware $BL_PKGS pipewire pipewire-pulse wireplumber artix-keyring archlinux-keyring artix-mirrorlist sudo git --overwrite="*" 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+                if [ "$INIT_OK" == "true" ]; then
+                    pacstrap -C "$ARTIX_CONF" /mnt base base-devel openrc elogind-openrc $KERNEL_PKGS linux-firmware sof-firmware $BL_PKGS pipewire pipewire-pulse wireplumber artix-keyring archlinux-keyring artix-mirrorlist sudo git --overwrite="*" 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+                fi
 
                 if [ "$INIT_OK" == "true" ]; then
                     cp "$ARTIX_CONF" /mnt/etc/pacman.conf
@@ -969,9 +1279,7 @@ useradd -m -G wheel,audio,video "$USER_"
 echo "$USER_:$PASSWORD" | chpasswd
 sed -i 's/^# %wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/' /etc/sudoers
 
-mkinitcpio -P
-
-$(bootloader_chroot_script)
+if compgen -G "/etc/mkinitcpio.d/*.preset" >/dev/null; then mkinitcpio -P; else echo "No mkinitcpio preset supplied by kernel package; deferring initramfs generation."; fi
 
 mkdir -p /usr/local/bin /etc/xdg/autostart
 
@@ -1016,7 +1324,7 @@ if [ "$DE" == "1" ]; then
     DE_PKGS="plasma konsole dolphin"
     DESKTOP_PKGS="kitty fastfetch wl-clipboard sddm sddm-openrc power-profiles-daemon power-profiles-daemon-openrc pipewire pipewire-openrc pipewire-pulse pipewire-pulse-openrc wireplumber wireplumber-openrc pipewire-alsa alsa-utils alsa-utils-openrc"
 elif [ "$DE" == "2" ]; then
-    DE_PKGS="xorg-server xfce4 xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin"
+    DE_PKGS="xorg-server xorg-xinit xorg-xrandr xf86-input-libinput mesa xfce4-session xfce4-panel xfce4-settings xfdesktop xfwm4 thunar thunar-volman tumbler xfconf exo garcon xfce4-appfinder xfce4-terminal xfce4-power-manager xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin"
     DESKTOP_PKGS="kitty fastfetch sddm xclip maim sddm-openrc power-profiles-daemon power-profiles-daemon-openrc pipewire pipewire-openrc pipewire-pulse pipewire-pulse-openrc wireplumber wireplumber-openrc pipewire-alsa alsa-utils alsa-utils-openrc pavucontrol"
 fi
 
@@ -1037,10 +1345,19 @@ for attempt in 1 2 3; do
     sleep 5
 done
 
+if [ "$DE" == "2" ]; then
+    echo "=== Verifying Xorg and XFCE desktop installation ===" >&2
+    for desktop_pkg in xorg-server xorg-xinit xf86-input-libinput mesa xfce4-session xfce4-panel xfce4-settings xfdesktop xfwm4 thunar sddm; do
+        pacman -Q "\$desktop_pkg" >/dev/null 2>&1 || { echo "FATAL: required XFCE/Xorg package missing: \$desktop_pkg" >&2; exit 1; }
+    done
+    command -v startxfce4 >/dev/null 2>&1 || { echo "FATAL: startxfce4 was not installed; XFCE session cannot start." >&2; exit 1; }
+    [ -f /usr/share/xsessions/xfce.desktop ] || { echo "FATAL: XFCE X11 session file is missing." >&2; exit 1; }
+fi
+
 if [ -n "$GPU_PKGS" ]; then
     pacman -S --noconfirm --needed --overwrite="*" $GPU_PKGS || echo "WARNING: GPU driver install failed ($GPU_PKGS), continuing without it." >&2
     case " $GPU_PKGS " in
-        *" nvidia-open "*) mkinitcpio -P ;;
+        *" nvidia-open "*) if compgen -G "/etc/mkinitcpio.d/*.preset" >/dev/null; then mkinitcpio -P; else echo "No mkinitcpio preset supplied by kernel package; deferring initramfs generation."; fi ;;
     esac
 fi
 EOF
@@ -1108,10 +1425,16 @@ Server = https://artixlinux.mirror.garr.it/\$repo/os/\$arch
 Server = https://mirror.freedif.org/artix/\$repo/os/\$arch
 EOF
 
+                append_elov_repo "$ARTIX_CONF" || INIT_OK=false
+                if [ "$INIT_OK" == "true" ]; then
+                    pacman --config "$ARTIX_CONF" -Sy --noconfirm 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+                fi
                 bootstrap_keyring artix-keyring "$ARTIX_CONF" artix
                 bootstrap_keyring archlinux-keyring "$ARTIX_CONF" archlinux /etc/pacman.conf
 
-                pacstrap -C "$ARTIX_CONF" /mnt base base-devel runit runit-rc elogind-runit linux linux-firmware sof-firmware $BL_PKGS artix-keyring archlinux-keyring artix-mirrorlist sudo git --overwrite="*" 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+                if [ "$INIT_OK" == "true" ]; then
+                    pacstrap -C "$ARTIX_CONF" /mnt base base-devel runit runit-rc elogind-runit $KERNEL_PKGS linux-firmware sof-firmware $BL_PKGS artix-keyring archlinux-keyring artix-mirrorlist sudo git --overwrite="*" 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+                fi
 
                 if [ "$INIT_OK" == "true" ]; then
                     cp "$ARTIX_CONF" /mnt/etc/pacman.conf
@@ -1199,9 +1522,7 @@ useradd -m -G wheel,audio,video "$USER_"
 echo "$USER_:$PASSWORD" | chpasswd
 sed -i 's/^# %wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/' /etc/sudoers
 
-mkinitcpio -P
-
-$(bootloader_chroot_script)
+if compgen -G "/etc/mkinitcpio.d/*.preset" >/dev/null; then mkinitcpio -P; else echo "No mkinitcpio preset supplied by kernel package; deferring initramfs generation."; fi
 
 mkdir -p /usr/local/bin /etc/xdg/autostart
 
@@ -1246,7 +1567,7 @@ if [ "$DE" == "1" ]; then
     DE_PKGS="plasma konsole dolphin"
     DESKTOP_PKGS="kitty fastfetch wl-clipboard sddm sddm-runit power-profiles-daemon power-profiles-daemon-runit pipewire pipewire-pulse wireplumber pipewire-alsa alsa-utils alsa-utils-runit"
 elif [ "$DE" == "2" ]; then
-    DE_PKGS="xorg-server xfce4 xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin"
+    DE_PKGS="xorg-server xorg-xinit xorg-xrandr xf86-input-libinput mesa xfce4-session xfce4-panel xfce4-settings xfdesktop xfwm4 thunar thunar-volman tumbler xfconf exo garcon xfce4-appfinder xfce4-terminal xfce4-power-manager xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin"
     DESKTOP_PKGS="kitty fastfetch sddm xclip maim sddm-runit power-profiles-daemon power-profiles-daemon-runit pipewire pipewire-pulse wireplumber pipewire-alsa alsa-utils alsa-utils-runit pavucontrol"
 fi
 
@@ -1266,10 +1587,19 @@ for attempt in 1 2 3; do
     sleep 5
 done
 
+if [ "$DE" == "2" ]; then
+    echo "=== Verifying Xorg and XFCE desktop installation ===" >&2
+    for desktop_pkg in xorg-server xorg-xinit xf86-input-libinput mesa xfce4-session xfce4-panel xfce4-settings xfdesktop xfwm4 thunar sddm; do
+        pacman -Q "\$desktop_pkg" >/dev/null 2>&1 || { echo "FATAL: required XFCE/Xorg package missing: \$desktop_pkg" >&2; exit 1; }
+    done
+    command -v startxfce4 >/dev/null 2>&1 || { echo "FATAL: startxfce4 was not installed; XFCE session cannot start." >&2; exit 1; }
+    [ -f /usr/share/xsessions/xfce.desktop ] || { echo "FATAL: XFCE X11 session file is missing." >&2; exit 1; }
+fi
+
 if [ -n "$GPU_PKGS" ]; then
     pacman -S --noconfirm --needed --overwrite="*" $GPU_PKGS || echo "WARNING: GPU driver install failed ($GPU_PKGS), continuing without it." >&2
     case " $GPU_PKGS " in
-        *" nvidia-open "*) mkinitcpio -P ;;
+        *" nvidia-open "*) if compgen -G "/etc/mkinitcpio.d/*.preset" >/dev/null; then mkinitcpio -P; else echo "No mkinitcpio preset supplied by kernel package; deferring initramfs generation."; fi ;;
     esac
 fi
 EOF
@@ -1342,10 +1672,16 @@ Server = https://artixlinux.mirror.garr.it/\$repo/os/\$arch
 Server = https://mirror.freedif.org/artix/\$repo/os/\$arch
 EOF
 
+                append_elov_repo "$ARTIX_CONF" || INIT_OK=false
+                if [ "$INIT_OK" == "true" ]; then
+                    pacman --config "$ARTIX_CONF" -Sy --noconfirm 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+                fi
                 bootstrap_keyring artix-keyring "$ARTIX_CONF" artix
                 bootstrap_keyring archlinux-keyring "$ARTIX_CONF" archlinux /etc/pacman.conf
 
-                pacstrap -C "$ARTIX_CONF" /mnt base base-devel dinit elogind-dinit linux linux-firmware sof-firmware $BL_PKGS artix-keyring archlinux-keyring artix-mirrorlist sudo git --overwrite="*" 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+                if [ "$INIT_OK" == "true" ]; then
+                    pacstrap -C "$ARTIX_CONF" /mnt base base-devel dinit elogind-dinit $KERNEL_PKGS linux-firmware sof-firmware $BL_PKGS artix-keyring archlinux-keyring artix-mirrorlist sudo git --overwrite="*" 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+                fi
 
                 if [ "$INIT_OK" == "true" ]; then
                     cp "$ARTIX_CONF" /mnt/etc/pacman.conf
@@ -1433,9 +1769,7 @@ useradd -m -G wheel,audio,video "$USER_"
 echo "$USER_:$PASSWORD" | chpasswd
 sed -i 's/^# %wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/' /etc/sudoers
 
-mkinitcpio -P
-
-$(bootloader_chroot_script)
+if compgen -G "/etc/mkinitcpio.d/*.preset" >/dev/null; then mkinitcpio -P; else echo "No mkinitcpio preset supplied by kernel package; deferring initramfs generation."; fi
 
 mkdir -p /usr/local/bin /etc/xdg/autostart
 
@@ -1480,7 +1814,7 @@ if [ "$DE" == "1" ]; then
     DE_PKGS="plasma konsole dolphin"
     DESKTOP_PKGS="kitty fastfetch wl-clipboard sddm sddm-dinit power-profiles-daemon power-profiles-daemon-dinit pipewire pipewire-pulse wireplumber pipewire-alsa alsa-utils alsa-utils-dinit"
 elif [ "$DE" == "2" ]; then
-    DE_PKGS="xorg-server xfce4 xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin"
+    DE_PKGS="xorg-server xorg-xinit xorg-xrandr xf86-input-libinput mesa xfce4-session xfce4-panel xfce4-settings xfdesktop xfwm4 thunar thunar-volman tumbler xfconf exo garcon xfce4-appfinder xfce4-terminal xfce4-power-manager xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin"
     DESKTOP_PKGS="kitty fastfetch sddm xclip maim sddm-dinit power-profiles-daemon power-profiles-daemon-dinit pipewire pipewire-pulse wireplumber pipewire-alsa alsa-utils alsa-utils-dinit pavucontrol"
 fi
 
@@ -1500,10 +1834,19 @@ for attempt in 1 2 3; do
     sleep 5
 done
 
+if [ "$DE" == "2" ]; then
+    echo "=== Verifying Xorg and XFCE desktop installation ===" >&2
+    for desktop_pkg in xorg-server xorg-xinit xf86-input-libinput mesa xfce4-session xfce4-panel xfce4-settings xfdesktop xfwm4 thunar sddm; do
+        pacman -Q "\$desktop_pkg" >/dev/null 2>&1 || { echo "FATAL: required XFCE/Xorg package missing: \$desktop_pkg" >&2; exit 1; }
+    done
+    command -v startxfce4 >/dev/null 2>&1 || { echo "FATAL: startxfce4 was not installed; XFCE session cannot start." >&2; exit 1; }
+    [ -f /usr/share/xsessions/xfce.desktop ] || { echo "FATAL: XFCE X11 session file is missing." >&2; exit 1; }
+fi
+
 if [ -n "$GPU_PKGS" ]; then
     pacman -S --noconfirm --needed --overwrite="*" $GPU_PKGS || echo "WARNING: GPU driver install failed ($GPU_PKGS), continuing without it." >&2
     case " $GPU_PKGS " in
-        *" nvidia-open "*) mkinitcpio -P ;;
+        *" nvidia-open "*) if compgen -G "/etc/mkinitcpio.d/*.preset" >/dev/null; then mkinitcpio -P; else echo "No mkinitcpio preset supplied by kernel package; deferring initramfs generation."; fi ;;
     esac
 fi
 EOF
@@ -1537,6 +1880,64 @@ SVCEOF
                     fi
                 fi
                 rm -f "$ARTIX_CONF"
+            fi
+
+            # Hard verification: never report a successful install unless the selected
+            # kernel AND its matching headers are installed in the target system.
+            if [ "$INIT_OK" == "true" ]; then
+                echo "=== Verifying selected kernel and matching headers ===" | tee -a "$LOGFILE"
+                append_elov_repo /mnt/etc/pacman.conf || INIT_OK=false
+                if [ "$INIT_OK" == "true" ]; then
+                    arch-chroot /mnt pacman -Sy --noconfirm 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+                fi
+                if [ "$INIT_OK" == "true" ]; then
+                    # Explicitly request both packages again; --needed leaves already
+                    # installed packages untouched and repairs any missing selection.
+                    arch-chroot /mnt pacman -S --needed --noconfirm $KERNEL_PKGS 2>&1 | tee -a "$LOGFILE" || INIT_OK=false
+                fi
+                if [ "$INIT_OK" == "true" ]; then
+                    for kernel_pkg in $KERNEL_PKGS; do
+                        if ! arch-chroot /mnt pacman -Q "$kernel_pkg" >> "$LOGFILE" 2>&1; then
+                            echo "FATAL: required kernel package '$kernel_pkg' is not installed." | tee -a "$LOGFILE"
+                            INIT_OK=false
+                        fi
+                    done
+                fi
+                if [ "$INIT_OK" != "true" ]; then
+                    echo "FATAL: selected kernel package set ($KERNEL_PKGS) could not be installed and verified. Refusing to report success." | tee -a "$LOGFILE"
+                fi
+            fi
+
+            if [ "$INIT_OK" == "true" ]; then
+                echo "=== Building initramfs and installing the bootloader ===" | tee -a "$LOGFILE"
+                arch-chroot /mnt /bin/bash 2>&1 <<BOOTFINALEOF | tee -a "$LOGFILE" || INIT_OK=false
+$(kernel_finalize_chroot_script)
+
+$(bootloader_chroot_script)
+BOOTFINALEOF
+            fi
+
+            if [ "$INIT_OK" == "true" ]; then
+                echo "=== Installing ELOV fetch utility ===" >> "$LOGFILE"
+                arch-chroot /mnt /bin/bash 2>&1 <<FETCHEOF | tee -a "$LOGFILE"
+pacman -S --needed --noconfirm git base-devel || echo "WARNING: could not install fetch build dependencies." >&2
+FETCH_TMP=\$(mktemp -d /tmp/visnux-fetch.XXXXXX)
+if command -v git >/dev/null 2>&1 && command -v make >/dev/null 2>&1 && git clone --depth 1 https://github.com/areofyl/fetch.git "\$FETCH_TMP/fetch"; then
+    make -C "\$FETCH_TMP/fetch" clean install || echo "WARNING: fetch build/install failed." >&2
+else
+    echo "WARNING: fetch could not be cloned or build tools are unavailable." >&2
+fi
+rm -rf "\$FETCH_TMP"
+install -d -o "$USER_" -g "$USER_" "/home/$USER_/.config/fetch"
+if [ -s "/home/$USER_/.config/fastfetch/logo.txt" ]; then
+    install -m 644 -o "$USER_" -g "$USER_" "/home/$USER_/.config/fastfetch/logo.txt" "/home/$USER_/.config/fetch/logo.txt"
+fi
+if ! grep -Fqx "alias fetch='command fetch'" "/home/$USER_/.bashrc" 2>/dev/null; then
+    printf '%s\n' "alias fetch='command fetch'" >> "/home/$USER_/.bashrc"
+fi
+chown "$USER_:$USER_" "/home/$USER_/.bashrc"
+FETCHEOF
+                [ $? -ne 0 ] && INIT_OK=false
             fi
 
             if [ "$INIT_OK" == "true" ]; then
