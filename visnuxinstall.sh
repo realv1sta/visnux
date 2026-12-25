@@ -1487,7 +1487,7 @@ ID=visnux
 BUILD_ID=rolling
 ANSI_COLOR="38;2;85;255;85"
 HOME_URL="https://github.com/realv1sta/visnux"
-DOCUMENTATION_URL="https://github.com/realv1sta/visnux"
+DOCUMENTATION_URL="https://github.com/realv1sta/visnux/wiki"
 LOGO=visnux
 OSSEOF
 
@@ -1699,7 +1699,7 @@ ID=visnux
 BUILD_ID=rolling
 ANSI_COLOR="38;2;85;255;85"
 HOME_URL="https://github.com/realv1sta/visnux"
-DOCUMENTATION_URL="https://github.com/realv1sta/visnux"
+DOCUMENTATION_URL="https://github.com/realv1sta/visnux/wiki"
 LOGO=visnux
 OSSEOF
 
@@ -1989,7 +1989,7 @@ ID=visnux
 BUILD_ID=rolling
 ANSI_COLOR="38;2;85;255;85"
 HOME_URL="https://github.com/realv1sta/visnux"
-DOCUMENTATION_URL="https://github.com/realv1sta/visnux"
+DOCUMENTATION_URL="https://github.com/realv1sta/visnux/wiki"
 LOGO=visnux
 OSSEOF
 
