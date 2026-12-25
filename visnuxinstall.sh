@@ -58,27 +58,56 @@ LOGFILE="/tmp/visnux_install.log"
 # -----------------------------------------------------------------------------
 # append_elov_repo <pacman.conf>
 # Adds the "ELOV" package repository (v1sta's personal repo, which carries the
-# vsx kernel, fetch, etc.) to a pacman config, but only once - the grep makes
-# the function idempotent so calling it twice will not duplicate the stanza.
+# vsx kernel, fastfetch, etc.) to a pacman config, placing it before all other
+# repositories so ELOV packages take precedence over Artix/Arch packages with
+# the same name (pacman uses the first repository listed). Any existing ELOV
+# section is moved to the top, making the function idempotent so calling it
+# twice will not duplicate the stanza.
 # Returns 1 if the config file does not exist / is unreadable.
 # -----------------------------------------------------------------------------
 append_elov_repo() {
     local conf="$1"
+    local tmp="${conf}.elov.tmp"
+    local rc
+
     # Refuse to touch a config that isn't there (a failed pacstrap, for example)
     [ -f "$conf" ] || return 1
-    # Only append if an exact "[ELOV]" section header isn't already present
-    if ! grep -q '^\[ELOV\]$' "$conf"; then
-        # Quoted heredoc delimiter ('ELOVCONF') => nothing inside is expanded,
-        # so the file gets these lines literally.
-        cat >> "$conf" <<'ELOVCONF'
 
-[ELOV]
-# The ELOV repo is not signed with a key Arch trusts, so accept it anyway.
-# (This is a deliberate trust decision for this third-party repo.)
-SigLevel = Optional TrustAll
-Server = https://realv1sta.github.io/ELOV
-ELOVCONF
+    # Rebuild the config with [ELOV] as the first repository section. An
+    # existing [ELOV] block is skipped and reinserted at the top.
+    if awk '
+        BEGIN { inserted = 0; skip_elov = 0 }
+        $0 == "[ELOV]" { skip_elov = 1; next }
+        skip_elov && /^\[[^]]+\]/ { skip_elov = 0 }
+        skip_elov { next }
+        !inserted && /^\[[^]]+\]/ && $0 != "[options]" {
+            print "[ELOV]"
+            print "# The ELOV repo is not signed with a key Arch trusts, so accept it anyway."
+            print "# (This is a deliberate trust decision for this third-party repo.)"
+            print "SigLevel = Optional TrustAll"
+            print "Server = https://realv1sta.github.io/ELOV"
+            print ""
+            inserted = 1
+        }
+        { print }
+        END {
+            if (!inserted) {
+                print ""
+                print "[ELOV]"
+                print "# The ELOV repo is not signed with a key Arch trusts, so accept it anyway."
+                print "# (This is a deliberate trust decision for this third-party repo.)"
+                print "SigLevel = Optional TrustAll"
+                print "Server = https://realv1sta.github.io/ELOV"
+            }
+        }
+    ' "$conf" > "$tmp"; then
+        cat "$tmp" > "$conf"
+        rc=$?
+    else
+        rc=1
     fi
+    rm -f "$tmp"
+    return "$rc"
 }
 
 # -----------------------------------------------------------------------------
@@ -1499,13 +1528,7 @@ mkdir -p /usr/share/pixmaps
 # git is needed to fetch the dotfiles and artwork from GitHub.
 pacman -S --noconfirm --overwrite="*" git || true
 
-# Seed the fastfetch config into /etc/skel so every new user gets it.
-if git clone https://github.com/beamyyl/fastfetch /tmp/fastfetch-skel; then
-    cp -r /tmp/fastfetch-skel/* /etc/skel/.config/ 2>/dev/null || true
-    rm -rf /tmp/fastfetch-skel
-else
-    echo "WARNING: could not clone beamyyl/fastfetch, /etc/skel/.config/fastfetch not seeded" >&2
-fi
+# Keep the fastfetch config directory for the generated logo file below.
 mkdir -p /etc/skel/.config/fastfetch
 
 # Same for the kitty terminal config.
@@ -1543,9 +1566,9 @@ sed -i 's/^# %wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/' /etc/sudoers
 # 1 = KDE Plasma, 2 = XFCE (on systemd everything comes from Arch repos).
 DE_PKGS=""
 if [ "$DE" == "1" ]; then
-    DE_PKGS="plasma konsole dolphin wl-clipboard kitty fastfetch sddm networkmanager nano sudo power-profiles-daemon"
+    DE_PKGS="plasma konsole dolphin wl-clipboard kitty ELOV/fastfetch sddm networkmanager nano sudo power-profiles-daemon"
 elif [ "$DE" == "2" ]; then
-    DE_PKGS="xorg-server xorg-xinit xorg-xrandr xf86-input-libinput mesa xfce4-session xfce4-panel xfce4-settings xfdesktop xfwm4 thunar thunar-volman tumbler xfconf exo garcon xfce4-appfinder xfce4-terminal xfce4-power-manager xfce4-whiskermenu-plugin xclip maim xfce4-pulseaudio-plugin kitty fastfetch sddm networkmanager nano sudo power-profiles-daemon"
+    DE_PKGS="xorg-server xorg-xinit xorg-xrandr xf86-input-libinput mesa xfce4-session xfce4-panel xfce4-settings xfdesktop xfwm4 thunar thunar-volman tumbler xfconf exo garcon xfce4-appfinder xfce4-terminal xfce4-power-manager xfce4-whiskermenu-plugin xclip maim xfce4-pulseaudio-plugin kitty ELOV/fastfetch sddm networkmanager nano sudo power-profiles-daemon"
 fi
 
 # Install the desktop with up to 3 attempts (network hiccups happen);
@@ -1711,13 +1734,7 @@ mkdir -p /usr/share/pixmaps
 # git is needed to fetch the dotfiles and artwork from GitHub.
 pacman -S --noconfirm --overwrite="*" git || true
 
-# Seed the fastfetch config into /etc/skel so every new user gets it.
-if git clone https://github.com/beamyyl/fastfetch /tmp/fastfetch-skel; then
-    cp -r /tmp/fastfetch-skel/* /etc/skel/.config/ 2>/dev/null || true
-    rm -rf /tmp/fastfetch-skel
-else
-    echo "WARNING: could not clone beamyyl/fastfetch, /etc/skel/.config/fastfetch not seeded" >&2
-fi
+# Keep the fastfetch config directory for the generated logo file below.
 mkdir -p /etc/skel/.config/fastfetch
 
 # Same for the kitty terminal config.
@@ -1811,10 +1828,10 @@ DESKTOP_PKGS=""
 
 if [ "$DE" == "1" ]; then
     DE_PKGS="plasma konsole dolphin"
-    DESKTOP_PKGS="kitty fastfetch wl-clipboard sddm sddm-openrc power-profiles-daemon power-profiles-daemon-openrc pipewire pipewire-openrc pipewire-pulse pipewire-pulse-openrc wireplumber wireplumber-openrc pipewire-alsa alsa-utils alsa-utils-openrc"
+    DESKTOP_PKGS="kitty ELOV/fastfetch wl-clipboard sddm sddm-openrc power-profiles-daemon power-profiles-daemon-openrc pipewire pipewire-openrc pipewire-pulse pipewire-pulse-openrc wireplumber wireplumber-openrc pipewire-alsa alsa-utils alsa-utils-openrc"
 elif [ "$DE" == "2" ]; then
     DE_PKGS="xorg-server xorg-xinit xorg-xrandr xf86-input-libinput mesa xfce4-session xfce4-panel xfce4-settings xfdesktop xfwm4 thunar thunar-volman tumbler xfconf exo garcon xfce4-appfinder xfce4-terminal xfce4-power-manager xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin"
-    DESKTOP_PKGS="kitty fastfetch sddm xclip maim sddm-openrc power-profiles-daemon power-profiles-daemon-openrc pipewire pipewire-openrc pipewire-pulse pipewire-pulse-openrc wireplumber wireplumber-openrc pipewire-alsa alsa-utils alsa-utils-openrc pavucontrol"
+    DESKTOP_PKGS="kitty ELOV/fastfetch sddm xclip maim sddm-openrc power-profiles-daemon power-profiles-daemon-openrc pipewire pipewire-openrc pipewire-pulse pipewire-pulse-openrc wireplumber wireplumber-openrc pipewire-alsa alsa-utils alsa-utils-openrc pavucontrol"
 fi
 
 # Retry loop: 3 attempts with a 5 second pause between them.
@@ -2001,13 +2018,7 @@ mkdir -p /usr/share/pixmaps
 # git is needed to fetch the dotfiles and artwork from GitHub.
 pacman -S --noconfirm --overwrite="*" git || true
 
-# Seed the fastfetch config into /etc/skel so every new user gets it.
-if git clone https://github.com/beamyyl/fastfetch /tmp/fastfetch-skel; then
-    cp -r /tmp/fastfetch-skel/* /etc/skel/.config/ 2>/dev/null || true
-    rm -rf /tmp/fastfetch-skel
-else
-    echo "WARNING: could not clone beamyyl/fastfetch, /etc/skel/.config/fastfetch not seeded" >&2
-fi
+# Keep the fastfetch config directory for the generated logo file below.
 mkdir -p /etc/skel/.config/fastfetch
 
 # Same for the kitty terminal config.
@@ -2099,10 +2110,10 @@ DESKTOP_PKGS=""
 
 if [ "$DE" == "1" ]; then
     DE_PKGS="plasma konsole dolphin"
-    DESKTOP_PKGS="kitty fastfetch wl-clipboard sddm sddm-runit power-profiles-daemon power-profiles-daemon-runit pipewire pipewire-pulse wireplumber pipewire-alsa alsa-utils alsa-utils-runit"
+    DESKTOP_PKGS="kitty ELOV/fastfetch wl-clipboard sddm sddm-runit power-profiles-daemon power-profiles-daemon-runit pipewire pipewire-pulse wireplumber pipewire-alsa alsa-utils alsa-utils-runit"
 elif [ "$DE" == "2" ]; then
     DE_PKGS="xorg-server xorg-xinit xorg-xrandr xf86-input-libinput mesa xfce4-session xfce4-panel xfce4-settings xfdesktop xfwm4 thunar thunar-volman tumbler xfconf exo garcon xfce4-appfinder xfce4-terminal xfce4-power-manager xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin"
-    DESKTOP_PKGS="kitty fastfetch sddm xclip maim sddm-runit power-profiles-daemon power-profiles-daemon-runit pipewire pipewire-pulse wireplumber pipewire-alsa alsa-utils alsa-utils-runit pavucontrol"
+    DESKTOP_PKGS="kitty ELOV/fastfetch sddm xclip maim sddm-runit power-profiles-daemon power-profiles-daemon-runit pipewire pipewire-pulse wireplumber pipewire-alsa alsa-utils alsa-utils-runit pavucontrol"
 fi
 
 # Retry loop (3 attempts, 5s apart).
@@ -2291,13 +2302,7 @@ mkdir -p /usr/share/pixmaps
 # git is needed to fetch the dotfiles and artwork from GitHub.
 pacman -S --noconfirm --overwrite="*" git || true
 
-# Seed the fastfetch config into /etc/skel so every new user gets it.
-if git clone https://github.com/beamyyl/fastfetch /tmp/fastfetch-skel; then
-    cp -r /tmp/fastfetch-skel/* /etc/skel/.config/ 2>/dev/null || true
-    rm -rf /tmp/fastfetch-skel
-else
-    echo "WARNING: could not clone beamyyl/fastfetch, /etc/skel/.config/fastfetch not seeded" >&2
-fi
+# Keep the fastfetch config directory for the generated logo file below.
 mkdir -p /etc/skel/.config/fastfetch
 
 # Same for the kitty terminal config.
@@ -2389,10 +2394,10 @@ DESKTOP_PKGS=""
 
 if [ "$DE" == "1" ]; then
     DE_PKGS="plasma konsole dolphin"
-    DESKTOP_PKGS="kitty fastfetch wl-clipboard sddm sddm-dinit power-profiles-daemon power-profiles-daemon-dinit pipewire pipewire-pulse wireplumber pipewire-alsa alsa-utils alsa-utils-dinit"
+    DESKTOP_PKGS="kitty ELOV/fastfetch wl-clipboard sddm sddm-dinit power-profiles-daemon power-profiles-daemon-dinit pipewire pipewire-pulse wireplumber pipewire-alsa alsa-utils alsa-utils-dinit"
 elif [ "$DE" == "2" ]; then
     DE_PKGS="xorg-server xorg-xinit xorg-xrandr xf86-input-libinput mesa xfce4-session xfce4-panel xfce4-settings xfdesktop xfwm4 thunar thunar-volman tumbler xfconf exo garcon xfce4-appfinder xfce4-terminal xfce4-power-manager xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin"
-    DESKTOP_PKGS="kitty fastfetch sddm xclip maim sddm-dinit power-profiles-daemon power-profiles-daemon-dinit pipewire pipewire-pulse wireplumber pipewire-alsa alsa-utils alsa-utils-dinit pavucontrol"
+    DESKTOP_PKGS="kitty ELOV/fastfetch sddm xclip maim sddm-dinit power-profiles-daemon power-profiles-daemon-dinit pipewire pipewire-pulse wireplumber pipewire-alsa alsa-utils alsa-utils-dinit pavucontrol"
 fi
 
 # Retry loop (3 attempts, 5s apart).
@@ -2505,36 +2510,6 @@ $(kernel_finalize_chroot_script)
 
 $(bootloader_chroot_script)
 BOOTFINALEOF
-            fi
-
-            # Install the "fetch" system-info tool from source and wire it up
-            # for the user we created (binary aliased as fetch, logo shared
-            # with the fastfetch config).
-            if [ "$INIT_OK" == "true" ]; then
-                echo "=== Installing ELOV fetch utility ===" >> "$LOGFILE"
-                arch-chroot /mnt /bin/bash 2>&1 <<FETCHEOF | tee -a "$LOGFILE"
-# Build dependencies for fetch (git to clone, base-devel for make/gcc).
-pacman -S --needed --noconfirm git base-devel || echo "WARNING: could not install fetch build dependencies." >&2
-FETCH_TMP=\$(mktemp -d /tmp/visnux-fetch.XXXXXX)
-if command -v git >/dev/null 2>&1 && command -v make >/dev/null 2>&1 && git clone --depth 1 https://github.com/areofyl/fetch.git "\$FETCH_TMP/fetch"; then
-    make -C "\$FETCH_TMP/fetch" clean install || echo "WARNING: fetch build/install failed." >&2
-else
-    echo "WARNING: fetch could not be cloned or build tools are unavailable." >&2
-fi
-rm -rf "\$FETCH_TMP"
-# Per-user config dir owned by the user; copy the generated logo over if any.
-install -d -o "$USER_" -g "$USER_" "/home/$USER_/.config/fetch"
-if [ -s "/home/$USER_/.config/fastfetch/logo.txt" ]; then
-    install -m 644 -o "$USER_" -g "$USER_" "/home/$USER_/.config/fastfetch/logo.txt" "/home/$USER_/.config/fetch/logo.txt"
-fi
-# "command fetch" bypasses the alias so the real binary still runs (alias
-# mainly exists so the config/logo are picked up as intended).
-if ! grep -Fqx "alias fetch='command fetch'" "/home/$USER_/.bashrc" 2>/dev/null; then
-    printf '%s\n' "alias fetch='command fetch'" >> "/home/$USER_/.bashrc"
-fi
-chown "$USER_:$USER_" "/home/$USER_/.bashrc"
-FETCHEOF
-                [ $? -ne 0 ] && INIT_OK=false
             fi
 
             # Final verdict: success dialog + leave the menu loop, or show the
