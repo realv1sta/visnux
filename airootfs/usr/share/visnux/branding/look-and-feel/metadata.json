@@ -1,0 +1,15 @@
+{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Visnux"
+            }
+        ],
+        "Category": "",
+        "Description": "Visnux Linux green theme",
+        "Id": "org.visnux.desktop",
+        "License": "MIT",
+        "Name": "Visnux Green"
+    }
+}
