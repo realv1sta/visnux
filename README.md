@@ -1,3 +1,6 @@
-# Planning to install Visnux? Check the wiki: https://github.com/realv1sta/visnux/wiki
+# Visnux Linux - Musl Version 🌳
 
-## The iso: https://github.com/realv1sta/visnux/releases/tag/visnux-musl
+https://github.com/realv1sta/visnux/wiki
+https://github.com/realv1sta/vimusl
+https://realv1sta.github.io/vimusl/
+https://github.com/realv1sta/vsx-kernel
